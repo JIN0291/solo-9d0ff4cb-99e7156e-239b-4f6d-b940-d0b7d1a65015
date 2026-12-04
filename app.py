@@ -39,6 +39,29 @@ def create_app(db_path: str | None = None) -> Flask:
         except (KeyError, TypeError, ValueError):
             raise FlashError("逻辑页号必须是整数")
 
+    def _optional_lpn() -> int | None:
+        data = request.get_json(silent=True)
+        raw = None
+        if isinstance(data, dict) and data.get("lpn") is not None:
+            raw = data["lpn"]
+        elif request.form.get("lpn") not in (None, ""):
+            raw = request.form.get("lpn")
+        if raw is None or raw == "":
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            raise FlashError("逻辑页号必须是整数")
+
+    def _lpns_from_request():
+        data = request.get_json(silent=True)
+        if isinstance(data, dict) and "lpns" in data:
+            return data["lpns"]
+        if request.form.get("lpns") is not None:
+            return request.form.get("lpns", "")
+        multi = request.form.getlist("lpn")
+        return multi if multi else ""
+
     def _wants_json() -> bool:
         return request.path.startswith("/api/") or (
             request.headers.get("Accept") == "application/json"
@@ -56,11 +79,14 @@ def create_app(db_path: str | None = None) -> Flask:
 
     @app.route("/")
     def index():
-        return render_template("index.html", s=storage.state())
+        with write_lock:
+            snapshot = storage.state()
+        return render_template("index.html", s=snapshot)
 
     @app.route("/api/state")
     def api_state():
-        return jsonify({"ok": True, "state": storage.state()})
+        with write_lock:
+            return jsonify({"ok": True, "state": storage.state()})
 
     @app.route("/write", methods=["POST"])
     def write_page():
@@ -74,6 +100,7 @@ def create_app(db_path: str | None = None) -> Flask:
             msg = (
                 f"写入成功：LPN{lpn} → PPN{info['ppn']}（块 B{info['block_id']}）"
                 + (f"，旧页 PPN{info['old_ppn']} 已失效" if info["old_ppn"] is not None else "")
+                + ("，本组预留名额已兑现" if info.get("reservation_fulfilled") else "")
             )
             if request.headers.get("Accept") == "application/json":
                 return jsonify({"ok": True, "info": info, "message": msg})
@@ -84,11 +111,12 @@ def create_app(db_path: str | None = None) -> Flask:
 
     @app.route("/read", methods=["POST"])
     def read_page():
-        try:
-            lpn = _lpn_from_form()
-            result = storage.read_page(lpn)
-        except FlashError as exc:
-            return _handle_error(exc)
+        with write_lock:
+            try:
+                lpn = _lpn_from_form()
+                result = storage.read_page(lpn)
+            except FlashError as exc:
+                return _handle_error(exc)
         msg = f"读回 LPN{lpn}（物理页 PPN{result['ppn']}）最近成功写入的内容：{result['content']}"
         if request.headers.get("Accept") == "application/json":
             return jsonify({"ok": True, "result": result, "message": msg})
@@ -103,12 +131,58 @@ def create_app(db_path: str | None = None) -> Flask:
             try:
                 info = storage.gc_step()
             except FlashError as exc:
+                # 回收步骤在极少见的防御性拒绝前可能已开事务，回滚避免
+                # 未提交的 gc_status 更新挂在共享连接上
+                storage.conn.rollback()
                 return _handle_error(exc)
         if request.headers.get("Accept") == "application/json":
             return jsonify({"ok": True, "info": info})
         from flask import flash
 
-        flash(info["message"], "ok" if info.get("action") != "idle_no_candidate" else "warn")
+        if info.get("action") == "reservation_blocked":
+            flash(info["message"], "warn")
+        elif info.get("action") == "idle_no_candidate":
+            flash(info["message"], "warn")
+        else:
+            flash(info["message"], "ok")
+        return redirect(url_for("index"))
+
+    @app.route("/reserve", methods=["POST"])
+    def reserve_create():
+        with write_lock:
+            try:
+                lpns = _lpns_from_request()
+                res = storage.create_reservation(lpns)
+            except FlashError as exc:
+                return _handle_error(exc)
+        msg = (
+            f"整组预留已确认：LPN{[it['lpn'] for it in res['items']]} 共 "
+            f"{res['total']} 页；名额将在各页首次写入成功时逐个兑现"
+        )
+        if _wants_json():
+            return jsonify({"ok": True, "reservation": res, "message": msg})
+        from flask import flash
+
+        flash(msg, "ok")
+        return redirect(url_for("index"))
+
+    @app.route("/reserve/release", methods=["POST"])
+    def reserve_release():
+        with write_lock:
+            try:
+                lpn = _optional_lpn()
+                res = storage.release_reservation(lpn)
+            except FlashError as exc:
+                return _handle_error(exc)
+        if lpn is None:
+            msg = "已释放整组未用预留名额，回收与其他写入的容量保障已放宽"
+        else:
+            msg = f"已释放 LPN{lpn} 的预留名额"
+        if _wants_json():
+            return jsonify({"ok": True, "reservation": res, "message": msg})
+        from flask import flash
+
+        flash(msg, "ok")
         return redirect(url_for("index"))
 
     @app.route("/reset", methods=["POST"])

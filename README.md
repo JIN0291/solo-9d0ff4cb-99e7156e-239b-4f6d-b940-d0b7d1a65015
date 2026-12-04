@@ -1,7 +1,9 @@
-# 虚拟闪存卷 · SSD 在线回收（GC）模拟器
+# 虚拟闪存卷 · SSD 在线回收（GC）与关键页预留模拟器
 
 用 Flask + SQLite 实现的虚拟闪存转换层（FTL），用来观察频繁改写后在线回收
-需要额外搬迁多少页、擦除哪些块。
+需要额外搬迁多少页、擦除哪些块；并支持值班员在卷快写满时**为一组关键逻辑页
+登记预留名额**：整组留得下才确认、同一时间只留一组、写入成功才兑现名额、
+回收遇到名额保障边界会停在原处等待兑现或释放。
 
 ## 卷几何与规则
 
@@ -11,6 +13,7 @@
 | 每块物理页 | 4 页（全卷 24 个物理页 PPN0~23） |
 | 开放逻辑页 | 16 个（LPN0~15） |
 | 空白页底线 | 平时至少保留 4 个空白页 |
+| 预留组 | 同一时间至多 1 组，每组 1~16 个去重 LPN，SQLite 持久化 |
 
 核心规则（与需求逐条对应）：
 
@@ -29,23 +32,51 @@
 8. **重启续跑**：所有页状态、映射、回收进度（回收块、下一处理位置）、统计和日志都在
    SQLite 中；进程或容器重启后自动恢复未完成的回收。
 9. **统计**：页面显示主机写页数、搬迁写页数、各块擦除次数（另含总擦除、空白页数）。
+10. **整组预留、单组生效**：网页/API 可登记一组待写 LPN（逗号分隔，如 `2,3,9`），
+    回收期间也能登记。登记前做整组容量核对，**整组留得下才确认**，放不下则一个名额
+    都不落账（原子）；同一时间只允许一组 active 预留，须先兑现或释放才能登记新组。
+11. **名额按成功写入兑现**：组内每个 LPN 一个名额；只有该页登记后的首次主机写
+    **成功**才把对应名额置为 `done`（记录落点 PPN）。写入被准入拒绝或内容非法时，
+    原物理页/逻辑内容与待写名额都保留，统计不增。未用名额可**按页释放**或**整组释放**。
+12. **名额保障的容量口径（共用空白页模型）**：设回收活动块 B 内剩余有效页 V、
+    组内待兑现名额 R、其中当前有效旧页就在 B 内的预留页数 r_in（这些页的预留写
+    若先于搬迁发生，会直接把 B 内旧页置失效、省掉一次搬迁——该写消耗的 1 张块外
+    空白页同时覆盖「名额兑现」与「搬迁需求」，即需求允许的「共用一张空白页」口径）。
+    则保证全部剩余名额可直接兑现、GC 可走完所需的块外空白页下界为
+    `need = V + R − r_in`（回收空闲时 V=r_in=0，need=R）。每次主机写/GC 搬迁前
+    都模拟事件后的 `(F,V,R,r_in)` 并要求 `F' ≥ need'`；不满足时普通写入返回 409
+    拒绝，GC 搬迁则**停在原处**（不推进 next_off、不改任何页），返回
+    `action=reservation_blocked` 并给出原因。
+13. **阻塞后的恢复**：GC 停在某有效页搬迁处时，值班员要么对相关预留 LPN 执行写入
+    （兑现名额，且常与被挡搬迁共用同一张空白页、省去该次搬迁），要么释放相关名额
+    （单页或整组，保障需求立即下降）；之后再点回收即从原位置继续。阻塞原因同时写入
+    日志、在网页 GC 卡片/物理页游标上常驻展示，并可由 `/api/state` 的 `gc.blocked`
+    复算——重启后照样显示。
+14. **预留与既有规则叠加**：预留期间普通（非预留）主机写在回收中仍受第 6 条准入
+    约束、回收空闲时仍受 4 页底线约束；预留写与所有搬迁/新写落点仍只使用回收块之外
+    的空白页（第 5 条不变）。
+15. **预留持久化与清空**：`reservation`/`reservation_items` 两张表在 SQLite 中，
+    重启后预留组、每项状态与阻塞预判都在；`POST /reset` 与载入样例 1/2
+    （内部都走 `reset()`）会清空预留。
 
 ## 目录结构
 
 ```
 .
-├── app.py              # Flask 路由（网页表单 + JSON API）
-├── storage.py          # 虚拟闪存核心：页状态、映射、GC 准入与逐页推进
-├── templates/index.html# 单页控制台（物理页色块、逻辑页表、日志、操作面板）
-├── tests.py            # 13 项自测（存储层 + HTTP 层）
-├── demo.py             # HTTP 演练脚本（两个样例 + 重启续跑）
+├── app.py              # Flask 路由（网页表单 + JSON API，含预留登记/释放）
+├── storage.py          # 虚拟闪存核心：页状态、映射、GC 准入、预留名额与保障闸门
+├── templates/index.html# 单页控制台（物理页色块、逻辑页表、预留面板、日志、操作面板）
+├── tests.py            # 22 项自测（存储层 + HTTP 层，含 9 项预留专项）
+├── demo.py             # HTTP 演练脚本（样例 1/2 + 预留案例 3 + 重启续跑）
 ├── Dockerfile
 ├── docker-compose.yml
 └── requirements.txt
 ```
 
 SQLite 表：`blocks`（擦除次数）、`pages`（24 个物理页状态/归属/内容）、
-`mappings`（LPN→PPN）、`gc_status`（回收进度，单行）、`stats`（计数）、`logs`（审计日志）。
+`mappings`（LPN→PPN）、`gc_status`（回收进度，单行）、`stats`（计数）、
+`logs`（审计日志）、`reservation`（当前预留组单例行：状态/总数/兑现/释放/时间戳）、
+`reservation_items`（组内每个 LPN：pending/done/released、兑现落点 PPN、时间戳）。
 
 ## 启动方式
 
@@ -70,12 +101,23 @@ python app.py            # 默认数据库 ./data/flash.db，可用 FLASH_DB 覆
 ## 网页与 API
 
 - `GET /`：控制台。绿色=空白 FREE、蓝色=有效 VALID、红色=失效 INVALID；
-  橙色边框为当前回收块，`▶ 下一步` 标出待处理物理页。
+  橙色边框为当前回收块，`▶ 下一步` 标出待处理物理页；回收被预留挡住时该页显示
+  `⏸ 预留暂停`，块边框变红并在回收卡片给出原因。
 - `POST /write`（表单字段 `lpn`,`content`）：主机写；加头 `Accept: application/json` 返回 JSON。
+  若 `lpn` 属于当前预留组的待写项且本次成功，响应 `info.reservation_fulfilled=true`。
 - `POST /read`（字段 `lpn`）：读回最近成功写入内容。
-- `POST /gc`：回收推进一步（空闲时先自动选块）。
-- `POST /demo/1`、`POST /demo/2`：载入演练样例；`POST /reset`：复位空白卷。
-- `GET /api/state`：完整状态 JSON。
+- `POST /gc`：回收推进一步（空闲时先自动选块）。预留冲突时 HTTP 仍为 200，
+  `info.action="reservation_blocked"` 且 `info.reason` 说明停在何处、如何恢复。
+- `POST /reserve`：登记一组预留。表单字段 `lpns`（逗号/空格/顿号/分号分隔，
+  如 `2,3,9`）；JSON 也接受 `{"lpns":[2,3]}`。整组放不下或已有活动组时
+  JSON 返回 409 `{"ok":false,"error":...}`，表单则回首页显示红色提示。
+- `POST /reserve/release`：释放未用名额。不带 `lpn` 释放整组；带 `lpn` 只释放该页。
+  同样支持表单与 `Accept: application/json`。
+- `POST /demo/1`、`POST /demo/2`：载入演练样例；`POST /reset`：复位空白卷
+  （二者都会清空预留）。
+- `GET /api/state`：完整状态 JSON；其中 `reservation` 含组状态、每项明细与实时
+  容量账（`budget.pool_free/valid_in_block/pending/in_block_reserved/need`），
+  `gc.blocked/block_reason` 为下一步是否会被预留闸门挡住的预判。
 
 ## 演练样例
 
@@ -84,7 +126,32 @@ python app.py            # 默认数据库 ./data/flash.db，可用 FLASH_DB 覆
 ```bash
 python demo.py --case 1   # 全失效块：B0/B1 各 4 个失效页，回收零搬迁直接擦除
 python demo.py --case 2   # 混合块：B0 含 2 失效 + 2 有效页，回收需搬迁 LPN2、LPN3
+python demo.py --case 3   # 预留专项（见下「网页演示脚本」）
 ```
+
+### 网页演示脚本（预留争用 → 阻塞 → 兑现共用页）
+
+1. `docker compose up --build` 后打开 http://localhost:5000，点 **载入样例2：混合块搬迁**。
+2. 点 3 次 **推进一步回收**：跳过 PPN0/PPN1，搬迁 LPN2→PPN18；此时 B0 只剩
+   PPN3(LPN3) 有效，块外空白 5 张。
+3. 用右侧 **主机读写** 依次写 `LPN5=t5`、`LPN6=t6`、`LPN7=t7`、`LPN8=t8`
+   （落点 PPN19~22），块外空白被耗到只剩 PPN23 一张。
+4. 在紫色 **关键页预留** 卡片输入 `3`，点 **登记整组预留**：容量账显示
+   `1 ≥ need 1（V=1 + R=1 − r_in=1）`，确认成功，卡片出现 LPN3 待写项与
+   「写入兑现 / 释放」按钮，顶部统计多了「预留待写页 = 1」。
+5. 在主机读写里尝试写 `LPN9=steal`：被 409/红条拒绝（预留保障准入），LPN9 仍为 `v9`。
+6. 点 **推进一步回收**：回收停在 B0 `#3`（PPN3/LPN3），页面出现 `⏸ 预留暂停`
+   与黄色原因条——下一步搬迁 LPN3 会用掉 PPN23，使预留写可省去的搬迁重叠失效。
+   再点一次仍是同一阻塞态（幂等）。
+7. 在预留卡片 LPN3 行的输入框填 `critical-LPN3`，点 **写入兑现**：写入落到
+   PPN23（正是被挡搬迁想用的那张页，即「共用一张空白页」），名额兑现、本组完成；
+   PPN3 同时失效，省掉 LPN3 的搬迁。
+8. 再点两次回收：PPN3 失效跳过 → 哨兵步擦除 B0（擦除 1 次）。最终搬迁写仅 1 页
+   （只有 LPN2），LPN3 由预留写直接消掉。
+9. （可选）重启验证：按下面的重启演练在阻塞中途 `docker compose restart`，
+   重启后预留组、待写 LPN3 与 `⏸` 阻塞标记都在，仍可写入兑现并走完回收。
+
+也可以用脚本一键跑第 2~8 步的 HTTP 流程：`python demo.py --case 3`。
 
 重启续跑演练：
 
@@ -96,11 +163,14 @@ python demo.py --resume --case 2         # 从下一物理页继续到擦除完�
 
 ## 自测与实测结果
 
-运行：`python -m unittest -v tests.py`（13 项，覆盖初始几何、out-of-place 更新、
-4 页底线拒绝、混合块搬迁擦除、回收中准入、块外落点、重启续跑、选块策略、
-擦除计数与页复用、边界输入、空间压力端到端、HTTP 层）。
+运行：`python -m unittest -v tests.py`（**22 项全部通过**：原 13 项 + 预留专项 9 项；
+无 Flask 时自动跳过 4 个 HTTP 用例，18 个存储层用例仍全过）。
 
-本环境实测结果（Python 3.11 + Flask 3.1.3，`Ran 13 tests ... OK`）：
+本环境实测：Python 3.11.2 + Flask 3.1.3 + gunicorn 23.0.0（与 Dockerfile 同一版本
+组合；沙箱无 Docker 守护进程，按 Dockerfile 的 CMD 以单 worker + 8 线程等价启动），
+`Ran 22 tests in ~1.7s ... OK`；系统 Python 无 Flask 时 `Ran 22 ... OK (skipped=4)`。
+
+原有 13 项基线结论保持不变（全部仍通过），要点：
 
 1. **回收中改写**（`test_05/06` + HTTP 复现）：样例 2 回收 B0 至仅剩 LPN3 有效、
    块外空白页耗尽到 1 时，改写外部 LPN5 返回 HTTP 409「需求 2 个，仅 1 个」且原值不变；
@@ -115,14 +185,62 @@ python demo.py --resume --case 2         # 从下一物理页继续到擦除完�
 4. **搬迁量与擦除统计**：样例 2 完整回收产生搬迁写 2 页、B0 擦除 1 次；样例 1 两个
    全失效块各 4 步跳过 + 1 步擦除，搬迁写 0、两次擦除分别记在 B0、B1。
 
+新增预留专项（`ReservationCase test_12~18`、`ReservationHttpCase` 2 项）实测覆盖：
+
+5. **整组原子确认与单组约束**（`test_12` + HTTP 并发压测）：`[2,5,2,"9","7"]`
+   去重为 4 页并落账；已有活动组时第二次登记返回 409；非法/空 LPN 拒绝；紧场景下
+   `[3,10]`（need=2 > F=1）整体拒绝且 `reservation` 表无任何行。另用 8 个并发
+   `/reserve` 请求压测：恰好 1 个 200、7 个 409。
+6. **名额只在成功写入后兑现、失败保留名额**（`test_13`）：阻塞场景登记 `[3]`
+   （F=1、V=1、r_in=1、need=1 恰好成立）；空白内容写入被拒后 item 仍 `pending`、
+   LPN3 仍读回 `v3`、主机写计数不增；随后成功写 `critical-3` 落点 PPN23，
+   item 转 `done`、组自动 `completed`、`reservation_fulfilled=true`。
+7. **写入争用与 GC 原地阻塞**（`test_14` + `demo.py --case 3` 真实 HTTP 复现）：
+   同场景下非预留写 LPN9 被保障闸门 409 拒绝（写后 need=1 > F'=0），读回仍 `v9`；
+   `POST /gc` 返回 200 `action=reservation_blocked, offset=3`，`next_off` 不变、
+   PPN3 仍 VALID、PPN23 仍 FREE；重复点击同一阻塞态。单页释放 LPN3 后回收恢复：
+   LPN3 搬迁到 PPN23，再一步擦除 B0。
+8. **兑现即共用空白页、省去搬迁**（`test_15` + e2e）：阻塞后直接写 LPN3 关键内容，
+   写入与被挡搬迁共用 PPN23，PPN3 失效使该次搬迁消失；最终全流程搬迁写仅 1 页
+   （LPN2），B0 擦除 1 次，LPN3=`critical-first`@P23、LPN2=`v2`@P18 均正确。
+9. **空闲登记 → 启动回收阻塞 → 释放恢复**（`test_18`）：样例 2 经两次收紧写把
+   空白压到 4 后，空闲登记 `[2,3,6,7]`（need=R=4）；启动回收跳过 PPN0/1 后在
+   PPN2/LPN2 处阻塞（搬后 need=4 > F'=3）；整组释放后 LPN2→P20、LPN3→P21 搬迁、
+   B0 擦除，统计搬迁写=2。
+10. **预留重启兑现**（`test_16` + 真实 gunicorn 杀进程/重启 HTTP 复现）：阻塞态
+    （组 `[3]` pending、GC `B0#3 blocked`）下 `pkill -9 gunicorn` 后用同一
+    `FLASH_DB` 重启；`/api/state` 显示预留组与阻塞预判原样恢复，再点 GC 仍为
+    `reservation_blocked`；HTTP 写 LPN3=`after-reboot-critical` 兑现到 PPN23，
+    随后跳过失效页并擦除 B0，全部读回正确。
+11. **复位/样例清空预留**（`test_17`）：`reset()`、`seed_demo_1()`、`seed_demo_2()`
+    后 `state.reservation is None`；整组释放后可登记新组。
+12. **并发写争用压测**（`/tmp/scratch/contention.py` 对运行中的 gunicorn 发 32 个
+    并发写，16 个 LPN 各 2 次）：恰好 20 个写成功（16 首写 + 4 次改写，受 4 页底线
+    约束）、12 个 409、无 5xx；`host_writes=20`、`free_pages=4`，全部 mapping 指向
+    VALID 页，16 个 LPN 读回内容都属于某次成功写入的载荷。
+
 ## 设计说明与余项
 
-- 回收期间允许空白页瞬时低于 4：此时分配受更严格的「保证剩余有效页迁完」准入约束，
-  擦除完成后即恢复 4 页底线；这是 GC 腾空间的正常瞬态，已在 UI 与日志中区分
-  「当前空白页」和「回收块外空白页」两个指标。
+- **预留容量口径**：实现采用题目允许的「共用一张空白页」重叠口径
+  `need = V + R − r_in`，并以「每次分配后模拟不变量 + GC 冲突即原地阻塞」保证
+  任意操作顺序下剩余名额都能直接兑现；这比「分别留空间」（保守地要求 `F ≥ V+R`）
+  更能利用「预留写同时消掉块内搬迁」的重叠，且阻塞/等待语义正是题目要求的安全网。
+  若希望更保守，可把确认与闸门的需求式改为 `V + R`（不计 r_in 抵扣），UI 容量账
+  与测试中的数字需同步调整。
+- 回收期间允许空白页瞬时低于 4：此时分配受更严格的准入约束（无预留时保证剩余
+  有效页迁完；有预留时再加名额保障不变量），擦除完成后即恢复 4 页底线；这是 GC
+  腾空间的正常瞬态，UI 与日志区分「当前空白页」「回收块外空白页」「预留保障需求」。
+- 写操作由 Flask 进程内 `threading.Lock` 串行化（含 `/` 与 `/api/state` 的读快照，
+  统一串行化共享 SQLite 连接）；SQLite WAL + 持久化表保证重启续跑。Compose 仍为
+  gunicorn 单 worker + 8 线程，**不要把 worker 调成多个**（多进程会绕过进程锁）。
 - 选块为贪心策略（失效页最多优先），未实现磨损均衡/冷热分离；块擦除次数已展示，
   可作为后续加入均衡策略的输入。
 - 页内容按单条文本模拟（上限 4096 字符），不模拟 OOB、ECC、写入延迟与并行通道。
-- 当前沙箱未安装 Docker，Compose 文件按标准 gunicorn 单 worker 配置编写，
-  已在本地用 Flask 服务完成等价的端到端验证；Docker 路径待有 Docker 的环境执行
-  `docker compose up --build` 复核。
+- **Docker 复核状态**：本沙箱没有安装 docker/podman 且无 `/var/run/docker.sock`、
+  无 root 权限，无法实际执行 `docker compose up --build`；已用 PyYAML 校验
+  `docker-compose.yml` 语法与服务/端口/卷配置，并用 `requirements.txt` 中同一版本
+  Flask 3.1.3 + gunicorn 23.0.0 在虚拟环境里**按 Dockerfile 的 CMD 原样启动
+  gunicorn（单 worker、8 线程、`app:app`、`FLASH_DB` 指向持久文件）**完成了全部
+  HTTP 端到端演示、并发压测与真实杀进程重启验证。在有 Docker 的环境执行
+  `docker compose up --build` 后打开 http://localhost:5000 即可按上面的网页脚本演示；
+  数据库位于命名卷 `flash-data:/data/flash.db`。

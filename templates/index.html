@@ -65,13 +65,39 @@
   .badge { font-size:11px; padding:2px 7px; border-radius:10px; }
   .badge.on { background:#fde9c8; color:#7a5200; }
   .badge.off { background:#e6eaf2; color:#5b6b85; }
+  .badge.pending { background:#fde9c8; color:#7a5200; }
+  .badge.done { background:#e3f4e8; color:#155f2c; }
+  .badge.released { background:#e6eaf2; color:#5b6b85; }
+  .stat.reserve { background:#f3edff; }
+  .stat.reserve .n { color:#6d28d9; }
   .row-gap { margin-top:14px; }
+  .resv-progress { margin:4px 0 10px; }
+  .resv-progress .bar { height:9px; background:#e6eaf2; border-radius:6px; overflow:hidden; }
+  .resv-progress .fill { height:100%; background:linear-gradient(90deg,#6d28d9,#a855f7);
+                          border-radius:6px; transition:width .25s; }
+  .resv-budget { font-size:12px; line-height:1.6; background:#f5f0ff;
+                 border:1px solid #ddd0fb; color:#4c1d95; border-radius:8px;
+                 padding:8px 10px; margin:10px 0; }
+  .resv-budget b { font-size:13px; }
+  .resv-budget .tight { color:#b3261e; font-weight:700; }
+  .resv-item { display:flex; align-items:center; gap:8px; flex-wrap:wrap;
+               padding:8px 0; border-bottom:1px dashed #e6eaf2; }
+  .lpn-chip { font-weight:700; background:#6d28d9; color:#fff; border-radius:6px;
+              padding:3px 9px; font-size:12px; min-width:46px; text-align:center; }
+  .lpn-chip.done { background:#1b7f3a; }
+  .lpn-chip.released { background:#9aa7bd; }
+  button.small { padding:5px 9px; font-size:12px; }
+  .resv-closed { font-size:12px; color:#5b6b85; background:#f0f4fb; border-radius:8px;
+                 padding:8px 10px; margin-bottom:10px; }
+  .block.blocked { border-color:#b3261e; box-shadow:0 0 0 2px rgba(179,38,30,.18); }
+  .cursor.paused { color:#ffd9a8; }
+  .log .kind { white-space:nowrap; }
 </style>
 </head>
 <body>
 <header>
-  <h1>虚拟闪存卷 · SSD 在线回收（GC）模拟器</h1>
-  <p>6 个擦除块 × 每块 4 页 = 24 个物理页 ｜ 16 个逻辑页 ｜ 写过的物理页仅在整块擦除后复用 ｜ 平时至少保留 {{ s.geometry.free_floor }} 个空白页</p>
+  <h1>虚拟闪存卷 · SSD 在线回收（GC）与关键页预留模拟器</h1>
+  <p>6 个擦除块 × 每块 4 页 = 24 个物理页 ｜ 16 个逻辑页 ｜ 写过的物理页仅在整块擦除后复用 ｜ 平时至少保留 {{ s.geometry.free_floor }} 个空白页 ｜ 快写满时可登记一组关键页预留名额，整组留得下才确认</p>
 </header>
 <main>
   <section>
@@ -89,6 +115,7 @@
         <div class="stat"><div class="n">{{ s.stats.total_erases }}</div><div class="l">总擦除次数</div></div>
         <div class="stat"><div class="n">{{ s.stats.free_pages }}</div><div class="l">当前空白页</div></div>
         <div class="stat"><div class="n">{{ s.stats.free_pages_outside_reclaim }}</div><div class="l">回收块外空白页</div></div>
+        <div class="stat reserve"><div class="n">{{ s.reservation.pending_count if s.reservation else 0 }}</div><div class="l">预留待写页</div></div>
       </div>
       <h2>物理页状态
         {% if s.gc.active %}
@@ -101,7 +128,8 @@
       </h2>
       <div class="blocks">
         {% for b in s.blocks %}
-        <div class="block {% if s.gc.active and s.gc.block_id == b.block_id %}reclaim{% endif %}">
+        <div class="block {% if s.gc.active and s.gc.block_id == b.block_id %}reclaim{% endif %}
+             {% if s.gc.active and s.gc.block_id == b.block_id and s.gc.blocked %}blocked{% endif %}">
           <h3>
             <span>块 B{{ b.block_id }}（PPN {{ b.block_id*4 }}~{{ b.block_id*4+3 }}）</span>
             <span>擦除 {{ b.erases }} 次</span>
@@ -114,7 +142,8 @@
               {% elif p.state == 'INVALID' %}失效{% else %}空白{% endif %}
             </span>
             {% if s.gc.active and s.gc.block_id == b.block_id and s.gc.next_off < 4 and s.gc.next_off == p.page_in_block %}
-              <span class="cursor">▶ 下一步</span>
+              {% if s.gc.blocked %}<span class="cursor paused" title="{{ s.gc.block_reason }}">⏸ 预留暂停</span>
+              {% else %}<span class="cursor">▶ 下一步</span>{% endif %}
             {% endif %}
           </div>
           {% endfor %}
@@ -144,6 +173,91 @@
 
   <aside>
     <div class="card">
+      <h2>关键页预留 · 名额保障
+        {% if s.reservation and s.reservation.active %}
+          <span class="badge on">一组进行中</span>
+        {% elif s.reservation %}
+          <span class="badge off">上组已结束 · {{ {'completed':'全部兑现','released':'已释放'}[s.reservation.status] }}</span>
+        {% else %}
+          <span class="badge off">无预留</span>
+        {% endif %}
+      </h2>
+
+      {% if s.reservation and s.reservation.active %}
+        {% set r = s.reservation %}
+        <div class="resv-progress">
+          <div class="bar"><div class="fill" style="width: {{ (r.fulfilled * 100 / r.total) if r.total else 0 }}%"></div></div>
+          <div class="muted" style="margin-top:4px">
+            整组 {{ r.total }} 页 ｜ 已兑现 {{ r.fulfilled }} ｜ 待写 <b style="color:#6d28d9">{{ r.pending_count }}</b> ｜ 已释放 {{ r.released }}
+          </div>
+        </div>
+        <div class="resv-budget">
+          容量保障（共用空白页口径）：可分配空白 <b>{{ r.budget.pool_free }}</b> 张
+          {% if r.budget.pool_free < r.budget.need %}<span class="tight">（当前已紧于下界）</span>{% endif %}
+          ≥ 保障需求 <b>{{ r.budget.need }}</b> 张<br>
+          需求 = 回收块剩余有效 V={{ r.budget.valid_in_block }} ＋ 待兑现名额 R={{ r.budget.pending }}
+          − 预留写可省去的搬迁 r_in={{ r.budget.in_block_reserved }}
+          {% if r.budget.reclaim_block is not none %}（回收块 B{{ r.budget.reclaim_block }}，空白只算块外）{% else %}（回收空闲）{% endif %}
+        </div>
+
+        <div>
+          {% for it in r["items"] %}
+            {% if it.status == 'pending' %}
+            <div class="resv-item">
+              <span class="lpn-chip">LPN{{ it.lpn }}</span>
+              <form class="inline" method="post" action="/write" style="flex:1 1 200px">
+                <input type="hidden" name="lpn" value="{{ it.lpn }}">
+                <input type="text" name="content" required placeholder="LPN{{ it.lpn }} 的关键新内容" style="flex:1 1 130px">
+                <button type="submit" class="small" style="background:#6d28d9">写入兑现</button>
+              </form>
+              <form method="post" action="/reserve/release"
+                    onsubmit="return confirm('释放 LPN{{ it.lpn }} 的未用名额？');">
+                <input type="hidden" name="lpn" value="{{ it.lpn }}">
+                <button type="submit" class="secondary small">释放</button>
+              </form>
+            </div>
+            {% else %}
+            <div class="resv-item">
+              <span class="lpn-chip {{ it.status }}">LPN{{ it.lpn }}</span>
+              {% if it.status == 'done' %}
+                <span class="badge done">已兑现 → P{{ it.ppn }}</span>
+              {% else %}
+                <span class="badge released">名额已释放</span>
+              {% endif %}
+            </div>
+            {% endif %}
+          {% endfor %}
+        </div>
+
+        <form class="inline row-gap" method="post" action="/reserve/release"
+              onsubmit="return confirm('释放整组全部 {{ r.pending_count }} 个未用名额？');">
+          <button type="submit" class="danger">释放全部未用名额（{{ r.pending_count }}）</button>
+        </form>
+        <p class="muted row-gap">名额只在该页<b>首次写入成功</b>后消耗；写入被拒绝时原值与名额都保留。
+          若回收下一步搬迁会占掉保障所需空白页，回收会停在原处并在此/日志说明，兑现或释放相关名额后自动可继续。</p>
+      {% else %}
+        {% if s.reservation %}
+        <div class="resv-closed">
+          上一组（{{ s.reservation.total }} 页：兑现 {{ s.reservation.fulfilled }}、释放 {{ s.reservation.released }}）已结束。
+          现在可以登记新的一组。
+        </div>
+        {% endif %}
+        <form class="inline" method="post" action="/reserve">
+          <input type="text" name="lpns" list="lpn-options" required
+                 placeholder="待写 LPN，如 2,3,9（逗号/空格分隔）" style="flex:1 1 220px">
+          <datalist id="lpn-options">
+            {% for l in range(16) %}<option value="{{ l }}"></option>{% endfor %}
+          </datalist>
+          <button type="submit" style="background:#6d28d9">登记整组预留</button>
+        </form>
+        <p class="muted row-gap">
+          登记一组<b>关键待写页</b>：系统先做整组容量核对，<b>整组留得下才确认</b>（放不下则一个名额都不登记）；
+          回收期间也能登记；<b>同一时间只保留一组</b>。登记后可在下方逐页写入兑现，或释放未用名额。
+        </p>
+      {% endif %}
+    </div>
+
+    <div class="card">
       <h2>主机读写</h2>
       <form class="inline" method="post" action="/write">
         <input type="number" name="lpn" min="0" max="15" required placeholder="LPN 0-15">
@@ -161,7 +275,9 @@
       <h2>在线回收（逐页推进）</h2>
       <p class="muted">
         {% if s.gc.active %}
-          {% if s.gc.next_off >= 4 %}
+          {% if s.gc.blocked %}
+          <span style="color:#b3261e;font-weight:700">⏸ 回收 B{{ s.gc.block_id }} 停在位置 #{{ s.gc.next_off }}（预留保障阻挡，未推进）</span>
+          {% elif s.gc.next_off >= 4 %}
           正在回收 B{{ s.gc.block_id }}：4 页已处理完，下一步执行擦除检查。
           {% else %}
           正在回收 B{{ s.gc.block_id }}，下一处理位置 #{{ s.gc.next_off }}。
@@ -170,12 +286,16 @@
           当前空闲，点击后自动挑选含失效页最多的块。
         {% endif %}
       </p>
+      {% if s.gc.active and s.gc.blocked %}
+      <div class="flash warn" style="margin:8px 0">{{ s.gc.block_reason }}</div>
+      {% endif %}
       <form class="inline" method="post" action="/gc">
         <button type="submit" class="warn">
-          {{ '推进一步回收' if s.gc.active else '开始回收（一步）' }}
+          {{ '再推进一步回收' if s.gc.active else '开始回收（一步）' }}
         </button>
       </form>
-      <p class="muted row-gap">每点击一次处理一个物理页：有效页搬迁到块外空白页，失效/空白页跳过；4 页全部处理完且块内没有有效页时才允许整块擦除。</p>
+      <p class="muted row-gap">每点击一次处理一个物理页：有效页搬迁到块外空白页，失效/空白页跳过；4 页全部处理完且块内没有有效页时才允许整块擦除。
+        存在预留组时，若下一步搬迁会占掉余下名额所需空白页，本步不执行、回收停在原处并说明原因，等相关名额兑现或释放后再继续。</p>
     </div>
 
     <div class="card row-gap">

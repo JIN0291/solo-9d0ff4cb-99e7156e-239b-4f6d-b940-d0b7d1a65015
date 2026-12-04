@@ -5,7 +5,8 @@
   1. 先启动服务：docker compose up --build   （或 python app.py）
   2. python demo.py            # 样例 1：全失效块，零搬迁回收
   3. python demo.py --case 2   # 样例 2：混合块，逐页搬迁后擦除
-  4. python demo.py --case 2 --stop-after 3   # 演示中途停掉进程再重启续跑
+  4. python demo.py --case 3   # 预留专项：整组登记、争用拒绝、GC 阻塞、兑现共用页
+  5. python demo.py --case 2 --stop-after 3   # 演示中途停掉进程再重启续跑
 
 重启续跑演练（手动）：
   python demo.py --case 2 --stop-after 3
@@ -104,15 +105,68 @@ def resume(case: int) -> None:
             print(f"  LPN{l['lpn']} @ P{l['ppn']}: {l['content']}")
 
 
+def run_reservation_case() -> None:
+    """案例 3：关键页预留全流程——整组确认、争用拒绝、GC 阻塞、兑现共用页。"""
+    print("== 载入演练样例 2（B0：2 失效 + 2 有效 LPN2/LPN3） ==")
+    call("/demo/2")
+    show(state())
+    print("== 推进 3 步：跳过 PPN0/1，搬迁 LPN2 -> PPN18 ==")
+    for _ in range(3):
+        r = call("/gc")
+        print("  " + r.get("info", {}).get("message", r.get("error", "")))
+    print("== 4 次外部收紧写 LPN5~8：块外空白 5 -> 1（仅剩 PPN23） ==")
+    for lpn in (5, 6, 7, 8):
+        r = call("/write", {"lpn": str(lpn), "content": f"tight-{lpn}"})
+        print("  " + (r.get("message") or r.get("error", "")))
+    show(state())
+
+    print("== 登记关键预留组 [LPN3]：整组核对（共用空白页 need=V1+R1-r_in1=1） ==")
+    r = call("/reserve", {"lpns": "3"})
+    print("  " + (r.get("message") or r.get("error", "")))
+
+    print("== 争用写入非预留 LPN9：应被预留保障准入 409 拒绝，原值保留 ==")
+    r = call("/write", {"lpn": "9", "content": "steal-page"})
+    print("  " + (r.get("message") or r.get("error", "")))
+
+    print("== 推进一步回收：下一步搬迁 LPN3 会占掉共用空白页 -> 停在 #3 ==")
+    r = call("/gc")
+    info = r.get("info", {})
+    print("  action =", info.get("action"))
+    print("  " + info.get("message", r.get("error", "")))
+    show(state())
+
+    print("== 值班员写入 LPN3 关键内容：与搬迁共用 PPN23，兑现名额并省去搬迁 ==")
+    r = call("/write", {"lpn": "3", "content": "critical-LPN3"})
+    print("  " + (r.get("message") or r.get("error", "")))
+
+    print("== 再推进回收：PPN3 已失效被跳过 -> 下一步擦除 B0 ==")
+    for _ in range(2):
+        r = call("/gc")
+        print("  " + r.get("info", {}).get("message", r.get("error", "")))
+    show(state())
+
+    s = state()
+    print("== 校验关键页内容与预留状态 ==")
+    for l in s["lpns"]:
+        if l["lpn"] in (2, 3, 5, 6, 7, 8, 9):
+            print(f"  LPN{l['lpn']} @P{l['ppn']}: {l['content']}")
+    res = s.get("reservation") or {}
+    print(f"  预留组状态={res.get('status')} 待写={res.get('pending_count')} "
+          f"兑现={res.get('fulfilled')} 总擦除={s['stats']['total_erases']} "
+          f"搬迁写={s['stats']['relocation_writes']}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--case", type=int, choices=(1, 2), default=1)
+    ap.add_argument("--case", type=int, choices=(1, 2, 3), default=1)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--stop-after", type=int, default=None)
     args = ap.parse_args()
     try:
         if args.resume:
             resume(args.case)
+        elif args.case == 3:
+            run_reservation_case()
         else:
             run_case(args.case, args.stop_after)
     except urllib.error.URLError:
